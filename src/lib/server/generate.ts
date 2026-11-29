@@ -2,7 +2,16 @@ import "server-only";
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { StudyDraftSchema, type Study } from "@/lib/study";
-import { checkPlanTalks, checkTalks, talkCorrectionNote, type CitedTalk } from "@/lib/talks";
+import {
+  checkPlanTalks,
+  checkTalks,
+  overusedSpeakers,
+  planSpeakers,
+  recentTalksNote,
+  talkCorrectionNote,
+  varietyNote,
+  type CitedTalk,
+} from "@/lib/talks";
 import { PlanSchema, type PreparedPlan } from "@/lib/plans";
 import { buildPlanPrompt, buildSystemPrompt, type ReaderProfile } from "@/lib/server/prompt";
 import { effortFor, routeFor, type Route, type Task } from "@/lib/server/models";
@@ -29,7 +38,15 @@ import { notify } from "@/lib/server/notify";
  * it and listing that speaker's real talks; if the second still does, that
  * talk is left out. A talk that does not exist never reaches anyone. Plans
  * get the same check on every item that names a talk.
+ *
+ * Variety: a first try whose two study talks share a speaker, or whose plan
+ * leans on one speaker more than three times (unless the request named
+ * them), is sent up with a note asking for other voices. The website's
+ * studies are also told which talks the reader's recent studies used.
  */
+
+/** The most talks one speaker may give a plan before it is sent back. */
+const PLAN_PER_SPEAKER = 3;
 
 export type Generated<T> =
   | { ok: true; value: T }
@@ -114,6 +131,11 @@ function logTalkProblems(model: string, attempt: number, unreal: CitedTalk[], ta
   );
 }
 
+/** A line in the log whenever a draft leans on too few speakers. */
+function logVariety(task: Task, model: string, attempt: number, speakers: string[]) {
+  console.warn(JSON.stringify({ event: "talk_variety", task, model, attempt: attempt + 1, speakers }));
+}
+
 /** A line in the log when the first model's error sends a request up. */
 function stepUpLog(model: string, e: unknown) {
   const status = e instanceof Anthropic.APIError ? e.status : undefined;
@@ -169,12 +191,13 @@ export async function generateStudy(
   volumeName: string,
   profile: ReaderProfile | null,
   passage: { book: string | null; chapters: number[] } = { book: null, chapters: [] },
+  recentTalks: { speaker?: unknown; talk?: unknown }[] = [],
 ): Promise<Generated<Study>> {
   const anthropic = client();
   const models = tries(routeFor("study"));
   // Grounding: the model is told how long each chapter is before it writes.
   const counts = verseCountNote(passage.book, passage.chapters);
-  let ask = `Prepare a complete study for: ${reference} (${volumeName}).${counts ? ` ${counts}` : ""}`;
+  let ask = `Prepare a complete study for: ${reference} (${volumeName}).${counts ? ` ${counts}` : ""}${recentTalksNote(recentTalks)}`;
   let lastError = "";
   for (let attempt = 0; attempt < 2; attempt++) {
     const model = models[attempt];
@@ -210,9 +233,12 @@ export async function generateStudy(
         const { real, unreal } = checkTalks(validated.data.conference);
         if (problems.length > 0) logProblems("study", model, attempt, problems);
         if (unreal.length > 0) logTalkProblems(model, attempt, unreal);
-        if (attempt === 0 && (problems.length > 0 || unreal.length > 0)) {
+        const overused = overusedSpeakers(real.map((t) => t.speaker), 1);
+        if (overused.length > 0) logVariety("study", model, attempt, overused);
+        if (attempt === 0 && (problems.length > 0 || unreal.length > 0 || overused.length > 0)) {
           if (problems.length > 0) ask += correctionNote(problems);
           if (unreal.length > 0) ask += talkCorrectionNote(unreal);
+          if (overused.length > 0) ask += varietyNote(overused, 1);
           continue;
         }
         // Real talks only, each with its own address; references that still
@@ -275,9 +301,12 @@ export async function generatePlan(
         const talks = checkPlanTalks(validated.data.items);
         if (problems.length > 0) logProblems("plan", model, attempt, problems);
         if (talks.unreal.length > 0) logTalkProblems(model, attempt, talks.unreal, "plan");
-        if (attempt === 0 && (problems.length > 0 || talks.unreal.length > 0)) {
+        const overused = overusedSpeakers(planSpeakers(talks.items), PLAN_PER_SPEAKER, request);
+        if (overused.length > 0) logVariety("plan", model, attempt, overused);
+        if (attempt === 0 && (problems.length > 0 || talks.unreal.length > 0 || overused.length > 0)) {
           if (problems.length > 0) ask += correctionNote(problems);
           if (talks.unreal.length > 0) ask += talkCorrectionNote(talks.unreal);
+          if (overused.length > 0) ask += varietyNote(overused, PLAN_PER_SPEAKER);
           continue;
         }
         if (talks.items.length === 0) {

@@ -69,12 +69,24 @@ export async function POST(request: Request) {
     .eq("id", user.id)
     .maybeSingle<ReaderProfile>();
 
+  // 4b. The talks the reader's recent studies used, so the next study reaches
+  //     for other voices (lib/talks.ts recentTalksNote lets only real talks
+  //     from the list through to the prompt).
+  const { data: recent } = await supabase
+    .from("journal_entries")
+    .select("conference:content->conference")
+    .order("created_at", { ascending: false })
+    .limit(8);
+  const recentTalks = (recent ?? []).flatMap((row: { conference?: unknown }) =>
+    Array.isArray(row.conference) ? row.conference : [],
+  );
+
   // 5. Generate (lib/server/generate.ts: model per decision 0005, one retry
   //    on validation failure, specific messages).
   const generated = await generateStudy(reference, volumeName, profile ?? null, {
     book: parsedBody.data.book,
     chapters: parsedBody.data.chapters,
-  });
+  }, recentTalks);
   if (!generated.ok) return err(generated.status, generated.message, generated.type);
   const study = generated.value;
 

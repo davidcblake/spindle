@@ -159,3 +159,63 @@ export function checkPlanTalks<T extends PlanItemDraft>(items: T[]): { items: (T
   }
   return { items: checked, unreal };
 }
+
+/**
+ * Variety (so studies and plans don't keep returning to the same two or three
+ * best-known voices). The surnames cited more than `max` times, leaving out
+ * any speaker the reader asked for by name in `asked` (a plan request like
+ * "Elder Maxwell's talks" is meant to repeat him).
+ */
+export function overusedSpeakers(speakers: string[], max: number, asked = ""): string[] {
+  const named = asked.toLowerCase();
+  const counts = new Map<string, { count: number; speaker: string }>();
+  for (const speaker of speakers) {
+    const key = surname(speaker);
+    if (!key) continue;
+    const seen = counts.get(key);
+    counts.set(key, { count: (seen?.count ?? 0) + 1, speaker: seen?.speaker ?? speaker.trim() });
+  }
+  return [...counts.entries()]
+    .filter(([key, { count }]) => count > max && !new RegExp(`\\b${key}\\b`).test(named))
+    .map(([, { speaker }]) => speaker);
+}
+
+/** The speakers of a plan's items that name talks. */
+export function planSpeakers(items: PlanItemDraft[]): string[] {
+  return items.flatMap((item) => {
+    const match = item.reference.trim().match(PLAN_TALK_RE);
+    return match ? [match[1].trim()] : [];
+  });
+}
+
+/** What a second try is told when the first leaned on too few speakers. */
+export function varietyNote(overused: string[], perSpeaker: number): string {
+  return (
+    `\n\nA previous draft relied too heavily on ${overused.join(" and ")}. ` +
+    `Use ${perSpeaker === 1 ? "a different speaker for each talk" : `no speaker more than ${perSpeaker} times`}, ` +
+    `choosing other apostles, prophets, Seventies and general officers whose talks fit these specific chapters.`
+  );
+}
+
+/**
+ * Talks the reader's recent studies already featured, as the next study is
+ * told about them. Only talks on the real list get through (by its own title
+ * and speaker), so nothing but list facts ever reaches the prompt.
+ */
+export function recentTalksNote(recent: { speaker?: unknown; talk?: unknown }[], limit = 16): string {
+  const seen = new Set<string>();
+  const listed: string[] = [];
+  for (const entry of recent) {
+    if (typeof entry?.speaker !== "string" || typeof entry?.talk !== "string") continue;
+    const talk = findTalk(entry.speaker, entry.talk);
+    if (!talk || seen.has(talk.url)) continue;
+    seen.add(talk.url);
+    listed.push(`${talk.speaker} — "${talk.title.replace(/^[“"]|[”"]$/g, "")}"`);
+    if (listed.length >= limit) break;
+  }
+  if (listed.length === 0) return "";
+  return (
+    ` The reader's recent studies already featured these conference talks: ${listed.join("; ")}. ` +
+    `Choose different talks this time, and favor speakers not on that list, unless one of these is uniquely the best fit for this passage.`
+  );
+}
